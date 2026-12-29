@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hmac
 import os
 import tempfile
 import threading
@@ -13,7 +14,7 @@ import urllib.parse
 from pathlib import Path
 
 import yt_dlp
-from fastapi import BackgroundTasks, FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.websockets import WebSocketState
@@ -29,10 +30,15 @@ from src.core.ffmpeg_helper import find_ffmpeg
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DOCS_INDEX = PROJECT_ROOT / "docs" / "index.html"
 
+
+def _is_cloud_env() -> bool:
+    return bool(
+        os.environ.get("RENDER") or os.environ.get("KOYEB_APP_NAME") or os.environ.get("CLOUD_ENV")
+    )
+
+
 # Use temp directory in cloud containers (e.g. Render/Koyeb), Downloads locally
-_IS_CLOUD = bool(
-    os.environ.get("RENDER") or os.environ.get("KOYEB_APP_NAME") or os.environ.get("CLOUD_ENV")
-)
+_IS_CLOUD = _is_cloud_env()
 _DEFAULT_TEMP_DIR = Path(tempfile.gettempdir()) / "WebVideoDownloads"
 DOWNLOAD_DIR = Path(
     os.environ.get(
@@ -73,11 +79,39 @@ def _get_access_token() -> str:
     return os.environ.get("API_ACCESS_TOKEN", "").strip()
 
 
+def _is_auth_misconfigured() -> bool:
+    """In cloud deployments, fail closed if API_ACCESS_TOKEN is missing unless explicitly opted out."""
+    if not _is_cloud_env():
+        return False
+    allow_unauth = os.environ.get("ALLOW_UNAUTHENTICATED_CLOUD", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    return not allow_unauth and not _get_access_token()
+
+
+def _allow_web_browser_cookies() -> bool:
+    """Only allow WebSocket clients to read host browser cookies when explicitly opted in locally."""
+    if _is_cloud_env():
+        return False
+    return os.environ.get("ALLOW_WEB_BROWSER_COOKIES", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def _is_authorized(provided_token: str) -> bool:
+    if _is_auth_misconfigured():
+        return False
     expected = _get_access_token()
     if not expected:
         return True
-    return bool(provided_token and provided_token.strip() == expected)
+    candidate = (provided_token or "").strip()
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate, expected)
 
 
 def _create_cookie_context() -> tuple[str, str | None]:
@@ -150,6 +184,15 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
 @app.get("/", response_class=HTMLResponse)
 async def get_index() -> HTMLResponse:
     if DOCS_INDEX.exists():
@@ -165,7 +208,9 @@ async def health_check() -> JSONResponse:
             "status": "ok",
             "ffmpeg": bool(find_ffmpeg()),
             "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
-            "auth_required": bool(_get_access_token()),
+            "auth_required": bool(_get_access_token()) or _is_auth_misconfigured(),
+            "auth_misconfigured": _is_auth_misconfigured(),
+            "web_browser_cookies_enabled": _allow_web_browser_cookies(),
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "presets": [{"key": k, "label": v["label"]} for k, v in QUALITY_PRESETS.items()],
         }
@@ -177,8 +222,13 @@ async def serve_file(
     filename: str,
     background_tasks: BackgroundTasks,
     token: str = "",
+    authorization: str = Header(default=""),
 ):
-    if not _is_authorized(token):
+    auth_header = authorization if isinstance(authorization, str) else ""
+    bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    if _is_auth_misconfigured():
+        return HTMLResponse("Server API_ACCESS_TOKEN not configured", status_code=503)
+    if not _is_authorized(bearer_token or token):
         return HTMLResponse("Unauthorized", status_code=401)
 
     safe_name = os.path.basename(filename)
@@ -197,17 +247,28 @@ async def serve_file(
             os.utime(target, None)
         background_tasks.add_task(cleanup_expired_downloads, DOWNLOAD_DIR, FILE_TTL_SECONDS)
 
-    return FileResponse(path=str(target), filename=safe_name)
+    return FileResponse(
+        path=str(target),
+        filename=safe_name,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     global _active_downloads
 
+    if _is_auth_misconfigured():
+        await ws.close(code=4403, reason="Server API_ACCESS_TOKEN not configured")
+        return
+
     query_token = ws.query_params.get("token", "")
     auth_header = ws.headers.get("authorization", "")
     bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-    if not _is_authorized(query_token or bearer_token):
+    if not _is_authorized(bearer_token or query_token):
         await ws.close(code=4401, reason="Unauthorized")
         return
 
@@ -235,9 +296,10 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
             raw_url = (data.get("url") or "").strip()
             fmt = (data.get("format") or "best").strip()
-            browser = (data.get("browser") or "").strip().lower()
-            if browser == "none":
-                browser = ""
+            requested_browser = (data.get("browser") or "").strip().lower()
+            if requested_browser == "none":
+                requested_browser = ""
+            browser = requested_browser if _allow_web_browser_cookies() else ""
 
             try:
                 url = validate_http_url(raw_url)
@@ -264,7 +326,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
             try:
                 await safe_send({"type": "log", "data": f">> 開始任務：{url}"})
-                if browser:
+                if requested_browser and not browser:
+                    await safe_send(
+                        {
+                            "type": "log",
+                            "data": ">> 安全政策已停用遠端指定本機瀏覽器 Cookie（如需本機啟用請設定 ALLOW_WEB_BROWSER_COOKIES=1）。",
+                        }
+                    )
+                elif browser:
                     await safe_send(
                         {
                             "type": "log",

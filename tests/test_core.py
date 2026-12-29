@@ -317,6 +317,104 @@ class CoreTests(unittest.TestCase):
                 else:
                     os.environ["API_ACCESS_TOKEN"] = orig_token
 
+    def test_validate_http_url_blocks_ssrf_targets(self) -> None:
+        blocked_urls = (
+            "http://127.0.0.1:8000/secret",
+            "http://localhost/admin",
+            "http://foo.localhost/test",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://10.0.0.5/internal",
+            "http://192.168.1.1/",
+            "http://[::1]:8000/",
+            "http://[::ffff:127.0.0.1]/",
+            "https://user:pass@example.com/video",
+        )
+        for bad in blocked_urls:
+            with self.assertRaises(ValueError, msg=f"Should reject SSRF target: {bad}"):
+                validate_http_url(bad)
+
+        fake_dns = [(2, 1, 6, "", ("127.0.0.1", 0))]
+        with (
+            patch("src.core.downloader.socket.getaddrinfo", return_value=fake_dns),
+            self.assertRaises(ValueError),
+        ):
+            validate_http_url("https://rebind.example.com/video")
+
+    def test_cloud_fail_closed_auth_bearer_and_browser_cookie_guard(self) -> None:
+        orig_dir = web_app.DOWNLOAD_DIR
+        orig_render = os.environ.get("RENDER")
+        orig_token = os.environ.get("API_ACCESS_TOKEN")
+        orig_browser_flag = os.environ.get("ALLOW_WEB_BROWSER_COOKIES")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            web_app.DOWNLOAD_DIR = tmp_dir
+            sample = tmp_dir / "sample.mp4"
+            sample.write_bytes(b"MP4")
+            try:
+                os.environ["RENDER"] = "true"
+                os.environ.pop("API_ACCESS_TOKEN", None)
+                os.environ.pop("ALLOW_WEB_BROWSER_COOKIES", None)
+
+                client = TestClient(web_app.app)
+                health = client.get("/api/health")
+                self.assertEqual(health.status_code, 200)
+                self.assertEqual(health.headers.get("x-content-type-options"), "nosniff")
+                self.assertTrue(health.json()["auth_misconfigured"])
+                self.assertFalse(health.json()["web_browser_cookies_enabled"])
+
+                # Cloud without API_ACCESS_TOKEN must fail closed (503 on download)
+                self.assertEqual(client.get("/download/sample.mp4").status_code, 503)
+
+                # With API_ACCESS_TOKEN set, Bearer header works and browser cookie param is ignored
+                os.environ["API_ACCESS_TOKEN"] = "cloud-secret-xyz"
+                dl_resp = client.get(
+                    "/download/sample.mp4",
+                    headers={"Authorization": "Bearer cloud-secret-xyz"},
+                )
+                self.assertEqual(dl_resp.status_code, 200)
+                self.assertEqual(dl_resp.headers.get("cache-control"), "private, no-store")
+
+                captured_kwargs: dict[str, object] = {}
+
+                def fake_download(*args, **kwargs):
+                    captured_kwargs.update(kwargs)
+                    return DownloadResult(title="ok", filepath=str(sample))
+
+                with (
+                    patch.object(web_app.UniversalDownloaderEngine, "download", side_effect=fake_download),
+                    client.websocket_connect(
+                        "/ws", headers={"Authorization": "Bearer cloud-secret-xyz"}
+                    ) as ws,
+                ):
+                    ws.send_json(
+                        {
+                            "url": "https://www.youtube.com/watch?v=abc123",
+                            "format": "best",
+                            "browser": "chrome",
+                        }
+                    )
+                    while True:
+                        msg = ws.receive_json()
+                        if msg["type"] == "finished":
+                            break
+                self.assertEqual(captured_kwargs.get("browser_name"), "")
+            finally:
+                web_app.DOWNLOAD_DIR = orig_dir
+                if orig_render is None:
+                    os.environ.pop("RENDER", None)
+                else:
+                    os.environ["RENDER"] = orig_render
+                if orig_token is None:
+                    os.environ.pop("API_ACCESS_TOKEN", None)
+                else:
+                    os.environ["API_ACCESS_TOKEN"] = orig_token
+                if orig_browser_flag is None:
+                    os.environ.pop("ALLOW_WEB_BROWSER_COOKIES", None)
+                else:
+                    os.environ["ALLOW_WEB_BROWSER_COOKIES"] = orig_browser_flag
+
 
 if __name__ == "__main__":
     unittest.main()

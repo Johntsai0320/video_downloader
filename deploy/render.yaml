@@ -5,3 +5,6 @@ services:
     plan: free
     dockerContext: ..
     dockerfilePath: deploy/Dockerfile
+    envVars:
+      - key: API_ACCESS_TOKEN
+        sync: false
