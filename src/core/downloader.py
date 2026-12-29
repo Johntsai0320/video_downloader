@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import os
 import re
 import shutil
+import socket
 import sys
 import time
 import urllib.parse
@@ -105,14 +107,85 @@ def resolve_quality_key(quality_option: str) -> str:
     return _LABEL_TO_KEY.get(quality_option, "best")
 
 
-def validate_http_url(raw_url: str) -> str:
-    """Ensure the provided URL is a well-formed http/https URL."""
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
+
+
+def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only if the IP address is globally routable."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return bool(
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def _assert_public_host(hostname: str) -> None:
+    """Reject loopback, private, link-local/cloud-metadata, and DNS-resolved private hosts."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("網址主機名稱不可為空。")
+    if host in _BLOCKED_HOSTNAMES or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("基於 SSRF 安全防護，禁止存取本機或內網保留主機名稱。")
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if not _is_public_ip(ip_literal):
+            raise ValueError("基於 SSRF 安全防護，禁止存取本機、私網或雲端中繼資料 IP。")
+        return
+
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        try:
+            resolved_ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            continue
+        if not _is_public_ip(resolved_ip):
+            raise ValueError("基於 SSRF 安全防護，目標網域解析至非公開 IP，已拒絕連線。")
+
+
+def validate_http_url(raw_url: str, *, allow_private: bool | None = None) -> str:
+    """Ensure the provided URL is a well-formed public http/https URL (SSRF protected)."""
     url = (raw_url or "").strip()
     if not url:
         raise ValueError("請輸入有效網址。")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError("僅支援 http:// 或 https:// 網址。")
+    if parsed.username or parsed.password:
+        raise ValueError("網址不可內嵌帳號或密碼資訊。")
+    if allow_private is None:
+        allow_private = os.environ.get("ALLOW_PRIVATE_URLS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+    if not allow_private:
+        _assert_public_host(parsed.hostname or "")
     return url
 
 
@@ -193,6 +266,7 @@ def resolve_meta_redirect(
 ) -> tuple[str, str | None]:
     """Follow Threads /share/ redirects and decode shortcode or injected_media_ids."""
     try:
+        validate_http_url(raw_url)
         req = urllib.request.Request(
             raw_url,
             headers={
@@ -202,6 +276,7 @@ def resolve_meta_redirect(
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             final_url = resp.geturl()
+            validate_http_url(final_url)
             content = resp.read(262144).decode("utf-8", errors="ignore")
 
         match_post = re.search(r"/(?:post|t)/([A-Za-z0-9_-]+)", final_url)
