@@ -494,7 +494,8 @@ class UniversalDownloaderEngine:
             "Accept-Language": "zh-CN,zh;q=0.9,zh-TW;q=0.8,en-US;q=0.7,en;q=0.6",
         }
 
-        if any(domain in host for domain in _BILIBILI_DOMAINS):
+        is_bilibili = any(domain in host for domain in _BILIBILI_DOMAINS)
+        if is_bilibili:
             headers["Referer"] = "https://www.bilibili.com/"
             headers["Origin"] = "https://www.bilibili.com"
 
@@ -527,6 +528,10 @@ class UniversalDownloaderEngine:
             "http_chunk_size": 10 * 1024 * 1024,
             "http_headers": headers,
         }
+
+        # Bilibili UPOS/Akamai CDN rejects un-ranged full GETs on .m4s streams (HTTP 403/567).
+        if is_bilibili:
+            opts["http_chunk_size"] = 4 * 1024 * 1024
 
         if _should_use_system_certs():
             opts["compat_opts"] = ["no-certifi"]

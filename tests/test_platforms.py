@@ -116,6 +116,7 @@ class SocialPlatformMatrixTests(unittest.TestCase):
             opts = engine.build_ydl_opts(url, "/tmp/%(title)s.%(ext)s", "best")
             self.assertEqual(opts["http_headers"]["Referer"], "https://www.bilibili.com/")
             self.assertEqual(opts["http_headers"]["Origin"], "https://www.bilibili.com")
+            self.assertEqual(opts["http_chunk_size"], 4 * 1024 * 1024)
 
         # Without cookies, HTTP 412 produces actionable guidance
         with tempfile.TemporaryDirectory() as tmp:
