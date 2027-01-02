@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hashlib
 import hmac
+import importlib.metadata
 import os
 import tempfile
 import threading
@@ -13,10 +15,10 @@ import time
 import urllib.parse
 from pathlib import Path
 
-import yt_dlp
 from fastapi import BackgroundTasks, FastAPI, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.websockets import WebSocketState
 
 from src.core.downloader import (
@@ -73,6 +75,17 @@ ALLOWED_ORIGINS = (
 
 _active_downloads_lock = threading.Lock()
 _active_downloads = 0
+_cleanup_lock = threading.Lock()
+_last_cleanup_ts = 0.0
+_CLEANUP_COOLDOWN_SECONDS = 30.0
+_index_cache: tuple[float, str, str] | None = None
+
+
+def _get_yt_dlp_version() -> str:
+    try:
+        return importlib.metadata.version("yt-dlp")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def _get_access_token() -> str:
@@ -146,8 +159,16 @@ def cleanup_expired_downloads(
     ttl_seconds: int = FILE_TTL_SECONDS,
 ) -> int:
     """Remove expired media files and stale .part artifacts older than ttl_seconds."""
+    global _last_cleanup_ts
     if not AUTO_CLEANUP or not download_dir.exists():
         return 0
+    use_cooldown = download_dir == DOWNLOAD_DIR and ttl_seconds == FILE_TTL_SECONDS
+    if use_cooldown:
+        now_m = time.monotonic()
+        with _cleanup_lock:
+            if now_m - _last_cleanup_ts < _CLEANUP_COOLDOWN_SECONDS:
+                return 0
+            _last_cleanup_ts = now_m
     cutoff = time.time() - ttl_seconds
     removed = 0
     for entry in download_dir.iterdir():
@@ -182,6 +203,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 @app.middleware("http")
@@ -194,20 +216,29 @@ async def add_security_headers(request: Request, call_next):
 
 
 @app.get("/", response_class=HTMLResponse)
-async def get_index() -> HTMLResponse:
-    if DOCS_INDEX.exists():
-        return HTMLResponse(DOCS_INDEX.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Universal Video Hub</h1><p>Frontend not found.</p>", status_code=404)
+async def get_index(if_none_match: str = Header(default="")) -> Response:
+    global _index_cache
+    if not DOCS_INDEX.exists():
+        return HTMLResponse("<h1>Universal Video Hub</h1><p>Frontend not found.</p>", status_code=404)
+    mtime = DOCS_INDEX.stat().st_mtime
+    if _index_cache is None or _index_cache[0] != mtime:
+        html = DOCS_INDEX.read_text(encoding="utf-8")
+        etag = f'"{hashlib.blake2b(html.encode("utf-8"), digest_size=8).hexdigest()}"'
+        _index_cache = (mtime, html, etag)
+    _, html, etag = _index_cache
+    if isinstance(if_none_match, str) and if_none_match == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return HTMLResponse(html, headers={"ETag": etag, "Cache-Control": "no-cache"})
 
 
 @app.get("/api/health")
 async def health_check() -> JSONResponse:
-    cleanup_expired_downloads()
+    await asyncio.to_thread(cleanup_expired_downloads)
     return JSONResponse(
         {
             "status": "ok",
             "ffmpeg": bool(find_ffmpeg()),
-            "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
+            "yt_dlp_version": _get_yt_dlp_version(),
             "auth_required": bool(_get_access_token()) or _is_auth_misconfigured(),
             "auth_misconfigured": _is_auth_misconfigured(),
             "web_browser_cookies_enabled": _allow_web_browser_cookies(),
@@ -302,7 +333,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             browser = requested_browser if _allow_web_browser_cookies() else ""
 
             try:
-                url = validate_http_url(raw_url)
+                url = await asyncio.to_thread(validate_http_url, raw_url)
             except ValueError as val_err:
                 await safe_send({"type": "error", "data": str(val_err)})
                 continue
@@ -319,7 +350,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     continue
                 _active_downloads += 1
 
-            cleanup_expired_downloads()
+            await asyncio.to_thread(cleanup_expired_downloads)
             cancel_event = threading.Event()
             started_at = time.time()
             cookie_file, temp_cloud_cookie = _create_cookie_context()

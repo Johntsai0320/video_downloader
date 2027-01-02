@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import sys
@@ -26,6 +27,7 @@ def _candidate_dirs() -> list[str]:
     return dirs
 
 
+@functools.cache
 def _find_binary(name: str) -> str | None:
     exe_names = [f"{name}.exe", f"{name}.EXE", name] if sys.platform == "win32" else [name]
 
@@ -44,6 +46,7 @@ def _find_binary(name: str) -> str | None:
     return None
 
 
+@functools.cache
 def find_ffmpeg() -> str | None:
     """Locate the ffmpeg executable, falling back to imageio-ffmpeg if installed."""
     found = _find_binary("ffmpeg")
@@ -62,11 +65,13 @@ def find_ffmpeg() -> str | None:
     return None
 
 
+@functools.cache
 def find_ffprobe() -> str | None:
     """Locate the ffprobe executable if available."""
     return _find_binary("ffprobe")
 
 
+@functools.cache
 def get_ffmpeg_location() -> str | None:
     """Return the directory containing ffmpeg (preferred when ffprobe is alongside it) or exe path."""
     ffmpeg_exe = find_ffmpeg()
@@ -76,3 +81,9 @@ def get_ffmpeg_location() -> str | None:
     if ffprobe_exe and os.path.dirname(os.path.abspath(ffmpeg_exe)) == os.path.dirname(os.path.abspath(ffprobe_exe)):
         return os.path.dirname(os.path.abspath(ffmpeg_exe))
     return ffmpeg_exe
+
+
+def clear_cache() -> None:
+    """Forget cached lookups (e.g. after the user installs FFmpeg while the app is running)."""
+    for fn in (_find_binary, find_ffmpeg, find_ffprobe, get_ffmpeg_location):
+        fn.cache_clear()
