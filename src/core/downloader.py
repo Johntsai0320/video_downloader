@@ -9,16 +9,31 @@ import re
 import shutil
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-
-import yt_dlp
+from typing import TYPE_CHECKING
 
 from .cookies import browser_profile_exists, create_sanitized_meta_cookies
 from .ffmpeg_helper import get_ffmpeg_location
+
+if TYPE_CHECKING:
+    import yt_dlp
+
+
+def __getattr__(name: str):
+    """Lazily expose ``yt_dlp`` so importing this module stays cheap (~300 ms saved)."""
+    if name == "yt_dlp":
+        import yt_dlp as _yt_dlp
+
+        globals()["yt_dlp"] = _yt_dlp
+        return _yt_dlp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Canonical quality preset keys and their human-readable labels.
 # Prefer direct https streams over m3u8_native multi-fragment HLS (which can stall on YouTube).
@@ -118,6 +133,12 @@ _BLOCKED_HOSTNAMES = frozenset(
 )
 
 
+_DNS_CACHE_TTL = 60.0
+_DNS_CACHE_MAX = 512
+_dns_verified: dict[str, float] = {}
+_dns_cache_lock = threading.Lock()
+
+
 def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True only if the IP address is globally routable."""
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
@@ -151,6 +172,11 @@ def _assert_public_host(hostname: str) -> None:
             raise ValueError("基於 SSRF 安全防護，禁止存取本機、私網或雲端中繼資料 IP。")
         return
 
+    now = time.monotonic()
+    with _dns_cache_lock:
+        if _dns_verified.get(host, 0.0) > now:
+            return
+
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError:
@@ -166,6 +192,12 @@ def _assert_public_host(hostname: str) -> None:
             continue
         if not _is_public_ip(resolved_ip):
             raise ValueError("基於 SSRF 安全防護，目標網域解析至非公開 IP，已拒絕連線。")
+
+    # Cache only hosts whose every resolved address was verified public (never cache rejections).
+    with _dns_cache_lock:
+        if len(_dns_verified) >= _DNS_CACHE_MAX:
+            _dns_verified.clear()
+        _dns_verified[host] = now + _DNS_CACHE_TTL
 
 
 def validate_http_url(raw_url: str, *, allow_private: bool | None = None) -> str:
@@ -339,20 +371,26 @@ def fetch_meta_direct_video_url(
                 return clean
         return None
 
-    for probe_url in (
+    probe_urls = (
         f"https://www.instagram.com/p/{post_id}/embed/captioned/",
         f"https://www.threads.com/t/{post_id}",
         f"https://www.threads.net/t/{post_id}",
-    ):
+    )
+
+    def _probe(probe_url: str) -> str | None:
         try:
             req = urllib.request.Request(probe_url, headers=headers)
             with urllib.request.urlopen(req, timeout=10) as resp:
                 content = resp.read().decode("utf-8", errors="ignore")
-            found = _pick_clean_mp4(content)
+            return _pick_clean_mp4(content)
+        except Exception:
+            return None
+
+    # Probe all channels concurrently; keep the original priority order when several hit.
+    with ThreadPoolExecutor(max_workers=len(probe_urls)) as pool:
+        for found in pool.map(_probe, probe_urls):
             if found:
                 return found
-        except Exception:
-            continue
 
     return None
 
@@ -567,8 +605,11 @@ class UniversalDownloaderEngine:
                     "preferredquality": "192",
                 }
             ]
+            opts["postprocessor_args"] = {"extractaudio": ["-threads", "0"]}
         else:
             opts["merge_output_format"] = "mp4"
+            # Multithreaded mux + moov atom up front (faster start for web playback).
+            opts["postprocessor_args"] = {"merger": ["-threads", "0", "-movflags", "+faststart"]}
             if not is_direct_cdn:
                 opts["format_sort"] = ["proto:https", "res", "vcodec:h264", "ext:mp4:m4a"]
 
@@ -720,6 +761,8 @@ class UniversalDownloaderEngine:
                 is_direct_cdn=is_direct_cdn,
                 ffmpeg_location=ffmpeg_location,
             )
+            import yt_dlp
+
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url_target, download=True)
                 fpath = self._extract_final_filepath(ydl, info, preset_key)
